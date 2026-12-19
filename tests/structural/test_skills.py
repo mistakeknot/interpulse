@@ -34,3 +34,10 @@ def test_skill_has_frontmatter(skill_dir):
     fm, _ = parse_frontmatter(skill_dir / "SKILL.md")
     assert fm is not None, f"{skill_dir.name}/SKILL.md has no frontmatter"
     assert "description" in fm, f"{skill_dir.name}/SKILL.md frontmatter missing 'description'"
+
+
+def test_pressure_shim_redirects_to_aleph_cost():
+    text = (SKILLS_DIR / "pressure" / "SKILL.md").read_text(encoding="utf-8")
+    assert len(text.encode("utf-8")) <= 2048
+    assert "interstat:aleph-cost" in text
+    assert "deprecated" in text.lower()
