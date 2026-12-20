@@ -4,11 +4,10 @@
 # remaining_percentage (when available from Claude Code).
 #
 # Dual-threshold: level = max(pressure_level, context_level)
-#   Pressure thresholds (heuristic):
-#     Green  : pressure < 60,  tokens < 150k  — no output
-#     Yellow : pressure >= 60, tokens >= 150k  — moderate warning
-#     Orange : pressure >= 90, tokens >= 180k  — wrap up warning
-#     Red    : pressure >= 120, tokens >= 200k — auto-checkpoint + urgent warning
+#   Pressure thresholds (heuristic, highest matching band wins):
+#     Yellow : pressure > 60,  tokens >= 60% of compact window (legacy > 150k)
+#     Orange : pressure > 90,  tokens >= 75% of compact window (legacy > 180k)
+#     Red    : pressure > 120, tokens >= 88% of compact window (legacy > 200k)
 #   Context thresholds (ground truth, normalized for 16.5% autocompact buffer):
 #     Green  : usable > 35%
 #     Yellow : usable <= 35%
@@ -83,15 +82,15 @@ fi
 # call once past the threshold.
 ABS_NOTE=""
 if [[ "$ABS_CROSSED" == true ]]; then
-  if [[ -n "$ABS_BAND_FILE" ]]; then
-    PREV_ABS_BAND=""
-    if [[ -f "$ABS_BAND_FILE" ]]; then
-      # P2-3: never let a failing `cat` (unreadable file) reach the
-      # script-wide ERR trap as the tail of an `&&` list -- that would
-      # silence this note permanently instead of just once.
-      PREV_ABS_BAND="$(cat "$ABS_BAND_FILE" 2>/dev/null)" || PREV_ABS_BAND=""
-    fi
-    if [[ "$PREV_ABS_BAND" != "$ABS_BAND" ]]; then
+  PREV_ABS_BAND=""
+  if [[ -f "$ABS_BAND_FILE" ]]; then
+    # P2-3: never let a failing `cat` (unreadable file) reach the
+    # script-wide ERR trap as the tail of an `&&` list -- that would
+    # silence this note permanently instead of just once.
+    PREV_ABS_BAND="$(cat "$ABS_BAND_FILE" 2>/dev/null)" || PREV_ABS_BAND=""
+  fi
+  if [[ "$PREV_ABS_BAND" != "$ABS_BAND" ]]; then
+    if [[ -n "$ABS_BAND_FILE" ]]; then
       # Grouped so 2>/dev/null actually covers a failure to OPEN
       # "$ABS_BAND_FILE" for writing (e.g. a foreign-owned/unreadable band
       # file left over from a prior run): `cmd > "$f" 2>/dev/null` alone
@@ -99,10 +98,13 @@ if [[ "$ABS_CROSSED" == true ]]; then
       # its "Permission denied" straight to the real stderr before
       # `2>/dev/null` ever takes effect.
       { printf '%s' "$ABS_BAND" > "$ABS_BAND_FILE"; } 2>/dev/null || true
-      ABS_NOTE="Real transcript context is ~${REAL_TOKENS} tokens, past the absolute handoff threshold of ${ABS_THRESHOLD} (independent of context-window percentage). Coordinator threads: run bb handoff coordinator enable --self --rotate-at N, with N at least ${ABS_THRESHOLD} and at least 2x the seedTokens shown by bb handoff coordinator status --self --json (bb declines a lower value); bb then rotates the thread on idle."
     fi
-  else
-    ABS_NOTE="Real transcript context is ~${REAL_TOKENS} tokens, past the absolute handoff threshold of ${ABS_THRESHOLD} (independent of context-window percentage). Coordinator threads: run bb handoff coordinator enable --self --rotate-at N, with N at least ${ABS_THRESHOLD} and at least 2x the seedTokens shown by bb handoff coordinator status --self --json (bb declines a lower value); bb then rotates the thread on idle."
+    ABS_NOTE="Real transcript context is ~${REAL_TOKENS} tokens, past the absolute handoff threshold of ${ABS_THRESHOLD} (independent of context-window percentage)."
+    if [[ -n "${T3CODE_THREAD_ID:-}" ]]; then
+      ABS_NOTE+=" $INTERPULSE_T3_GUIDANCE"
+    else
+      ABS_NOTE+=" Coordinator threads: run bb handoff coordinator enable --self --rotate-at N, with N at least ${ABS_THRESHOLD} and at least 2x the seedTokens shown by bb handoff coordinator status --self --json (bb declines a lower value); bb then rotates the thread on idle."
+    fi
   fi
 elif [[ -n "$ABS_BAND_FILE" ]]; then
   # P2-2: below threshold -- clear any stale band marker so climbing back
@@ -152,13 +154,25 @@ NEW_STATE=$(jq -n \
   '{calls:$calls, last_call_ts:$ts, pressure:$pressure, heavy_calls:$heavy, est_tokens:$tokens}')
 _ip_write_state "$SF" "$NEW_STATE"
 
-# Determine pressure-based threshold level
+# First token in each band. Preserve strict > comparisons on legacy limits.
+# Require at least 10,000 tokens. Limit to 17 significant decimal digits so
+# multiplying by 88 fits signed 64-bit arithmetic. Round fractional tokens up.
+YELLOW_AT=150001
+ORANGE_AT=180001
+RED_AT=200001
+if [[ "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" =~ ^0*([1-9][0-9]{4,16})$ ]]; then
+  WINDOW=$((10#${BASH_REMATCH[1]}))
+  YELLOW_AT=$(( (WINDOW * 60 + 99) / 100 ))
+  ORANGE_AT=$(( (WINDOW * 75 + 99) / 100 ))
+  RED_AT=$(( (WINDOW * 88 + 99) / 100 ))
+fi
+
 PRESSURE_LEVEL=""
-if (( EST_TOKENS > 200000 )) || awk "BEGIN{exit($PRESSURE > 120 ? 0 : 1)}" 2>/dev/null; then
+if (( EST_TOKENS >= RED_AT )) || awk "BEGIN{exit($PRESSURE > 120 ? 0 : 1)}" 2>/dev/null; then
   PRESSURE_LEVEL="red"
-elif (( EST_TOKENS > 180000 )) || awk "BEGIN{exit($PRESSURE > 90 ? 0 : 1)}" 2>/dev/null; then
+elif (( EST_TOKENS >= ORANGE_AT )) || awk "BEGIN{exit($PRESSURE > 90 ? 0 : 1)}" 2>/dev/null; then
   PRESSURE_LEVEL="orange"
-elif (( EST_TOKENS > 150000 )) || awk "BEGIN{exit($PRESSURE > 60 ? 0 : 1)}" 2>/dev/null; then
+elif (( EST_TOKENS >= YELLOW_AT )) || awk "BEGIN{exit($PRESSURE > 60 ? 0 : 1)}" 2>/dev/null; then
   PRESSURE_LEVEL="yellow"
 fi
 

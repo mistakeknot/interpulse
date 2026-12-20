@@ -17,7 +17,9 @@ setup() {
     HOOK="$BATS_TEST_DIRNAME/../../hooks/context-monitor.sh"
     FIXTURES="$BATS_TEST_DIRNAME/../fixtures/coordinator-handoff"
     SID="cm-abs-$$-$RANDOM"
+    unset CLAUDE_CODE_AUTO_COMPACT_WINDOW T3CODE_THREAD_ID BB_THREAD_ID
     unset INTERPULSE_COORD_CONTEXT_TOKENS
+    export HOME="$BATS_TEST_TMPDIR"
 
     # Band-throttle state now lives under INTERPULSE_COORD_STATE_DIR (P2-3
     # hardening: a predictable /tmp path is symlink-attackable on a shared
@@ -52,6 +54,89 @@ hook_input() {  # $1 = transcript path (or empty), $2 = tool_output length fille
 hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
     jq -n --arg t "$1" --arg sid "$SID" --rawfile out "$2" \
         '{session_id: $sid, tool_name: "Read", tool_output: $out, transcript_path: $t}'
+}
+
+# Seed cumulative estimates so a small tool call can exercise exact boundaries.
+check_estimate() {
+    printf '{"est_tokens":%d}\n' "$(($1 - 1))" > "$STATE_FILE"
+    rm -f "$DEBOUNCE_FILE"
+    run bash "$HOOK" <<< "$(hook_input "" "abcd")"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.est_tokens' "$STATE_FILE")" = "$1" ]
+    if [[ "$2" == green ]]; then
+        [ -z "$output" ]
+    else
+        [[ "$(jq -r '.additionalContext' <<<"$output")" == *"$2"* ]]
+    fi
+}
+
+@test "context-monitor: 160k window warns at 60%, 75% and 88%" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    check_estimate 95999 green
+    check_estimate 96000 "pressure is moderate"
+    check_estimate 119999 "pressure is moderate"
+    check_estimate 120000 "pressure is high"
+    check_estimate 140799 "pressure is high"
+    [ ! -e "$CHECKPOINT_FILE" ]
+    check_estimate 140800 "near exhaustion"
+    [ -f "$CHECKPOINT_FILE" ]
+}
+
+@test "context-monitor: bands scale with other decimal windows and round up" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=080001
+    check_estimate 48000 green
+    check_estimate 48001 "pressure is moderate"
+    check_estimate 60001 "pressure is high"
+    check_estimate 70401 "near exhaustion"
+}
+
+@test "context-monitor: unset window keeps strict legacy boundaries" {
+    check_estimate 150000 green
+    check_estimate 150001 "pressure is moderate"
+    check_estimate 180000 "pressure is moderate"
+    check_estimate 180001 "pressure is high"
+    check_estimate 200000 "pressure is high"
+    check_estimate 200001 "near exhaustion"
+}
+
+@test "context-monitor: empty, invalid, tiny and oversized windows use legacy bands" {
+    for window in '' 0 9999 -1 160k 160000.0 99999999999999999999999; do
+        export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$window"
+        check_estimate 140800 green
+        check_estimate 180001 "pressure is high"
+        check_estimate 200001 "near exhaustion"
+    done
+}
+
+@test "context-monitor: T3 guidance respects the independent real-token override" {
+    export T3CODE_THREAD_ID=t3-test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    export INTERPULSE_COORD_CONTEXT_TOKENS=125000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    [ "$status" -eq 0 ]
+    msg="$(jq -r '.additionalContext' <<<"$output")"
+    [[ "$msg" == *125000*checkpoint*'t3_thread_send(self, mode="queue", freshContext=true)'* ]]
+    [[ "$msg" != *"bb handoff"* ]]
+}
+
+@test "context-monitor: T3 wins over an inherited BB ID even without band storage" {
+    export T3CODE_THREAD_ID=t3-test BB_THREAD_ID=thr_test
+    export INTERPULSE_COORD_STATE_DIR="$STATE_DIR/file"
+    touch "$INTERPULSE_COORD_STATE_DIR"
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"freshContext=true"* ]]
+    [[ "$output" != *"bb handoff"* ]]
+}
+
+@test "context-monitor: BB guidance keeps the seed floor and idle rotation" {
+    export BB_THREAD_ID=thr_test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"bb handoff coordinator enable --self --rotate-at N, with N at least 100000 and at least 2x the seedTokens"* ]]
+    [[ "$output" == *"bb then rotates the thread on idle."* ]]
 }
 
 @test "context-monitor abs: no transcript_path leaves existing green behavior untouched" {

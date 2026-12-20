@@ -173,6 +173,10 @@ _ip_transcript_tokens() {
 # (bead mk-42j9.13) is retired now that trial is closed (bead mk-4dk5r).
 INTERPULSE_COORD_CONTEXT_DEFAULT=100000
 
+# T3 may inherit a BB thread ID. Keep the nudge advisory on both hook paths.
+# shellcheck disable=SC2034 # Read by both hooks after sourcing this library.
+INTERPULSE_T3_GUIDANCE='Save a deterministic checkpoint. At a clean seam, defer to the Steward or, if authorized, rotate with t3_thread_send(self, mode="queue", freshContext=true).'
+
 # Band index for a real-token count above a fixed absolute threshold,
 # matching Clavain's context-handoff.sh band semantics: one band per 25k
 # tokens, counted from zero regardless of where the threshold sits (so
