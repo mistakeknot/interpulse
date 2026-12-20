@@ -83,6 +83,25 @@ hook_input() {  # $1 = transcript path, $2 = stop_hook_active (true/false), $3 =
     [ ! -e "$STATE_DIR/bb-calls" ]   # bb consulted only above the threshold
 }
 
+@test "coordinator-handoff: subagent payloads cannot consume or clear parent handoff bands" {
+    export T3CODE_THREAD_ID=t3-test
+    parent="$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    run bash "$HOOK" <<< "$(jq '.agent_id="child"' <<< "$parent")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ ! -e "$STATE_DIR/sess-1.t3.band" ]
+
+    run bash "$HOOK" <<< "$parent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"freshContext=true"* ]]
+    echo 4 > "$STATE_DIR/sess-1.band"
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/60k.jsonl" | jq '.agent_id="child"')"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ "$(cat "$STATE_DIR/sess-1.t3.band")" = 5 ]
+    [ "$(cat "$STATE_DIR/sess-1.band")" = 4 ]
+}
+
 @test "coordinator-handoff: T3 advises once per band without blocking or calling bb" {
     unset BB_THREAD_ID
     export T3CODE_THREAD_ID=t3-test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000

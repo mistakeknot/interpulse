@@ -201,6 +201,8 @@ _ip_is_headless() {
 _ip_is_headless && exit 0
 
 INPUT="$(cat)"
+# A subagent must never consume or clear the parent session's handoff band.
+jq -e '(.agent_id // "") != ""' <<<"$INPUT" >/dev/null 2>&1 && exit 0
 
 STOP_ACTIVE="$(jq -r '.stop_hook_active // false' <<<"$INPUT" 2>/dev/null)" || exit 0
 [[ "$STOP_ACTIVE" == "true" ]] && exit 0

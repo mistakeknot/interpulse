@@ -90,6 +90,53 @@ model_context() {
     [ ! -e "$CHECKPOINT_FILE" ]
 }
 
+@test "context-monitor: activity scores warn only when transcript usage is unavailable" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    echo '{"type":"assistant","message":{"usage":{"input_tokens":20000}}}' > "$STATE_DIR/compact.jsonl"
+    for pair in "125:near exhaustion" "95:pressure is high" "65:pressure is moderate"; do
+        rm -f "$DEBOUNCE_FILE" "$CHECKPOINT_FILE"
+        printf '{"pressure":%d}\n' "${pair%%:*}" > "$STATE_FILE"
+        run bash "$HOOK" <<< "$(hook_input "$STATE_DIR/compact.jsonl")"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+        [ ! -e "$CHECKPOINT_FILE" ]
+        [ ! -e "$DEBOUNCE_FILE" ]
+
+        run bash "$HOOK" <<< "$(hook_input "$STATE_DIR/missing.jsonl")"
+        [ "$status" -eq 0 ]
+        [[ "$(model_context)" == *"${pair#*:}"* ]]
+    done
+}
+
+@test "context-monitor: subagent calls leave new and existing parent notices untouched" {
+    export T3CODE_THREAD_ID=t3-test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    parent="$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    child="$(jq '. + {agent_id:"child", agent_type:"general-purpose"}' <<< "$parent")"
+    run bash "$HOOK" <<< "$child"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ ! -e "$STATE_FILE" ]
+    [ ! -e "$DEBOUNCE_FILE" ]
+    [ ! -e "$ABS_BAND_FILE" ]
+
+    run bash "$HOOK" <<< "$parent"
+    [ "$status" -eq 0 ]
+    [[ "$(model_context)" == *"pressure is moderate"*"freshContext=true"* ]]
+    files=("$STATE_FILE" "$DEBOUNCE_FILE" "$ABS_BAND_FILE")
+    before="$(cksum "${files[@]}")"
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/160k-sonnet.jsonl" | jq '.agent_id="child"')"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ "$(cksum "${files[@]}")" = "$before" ]
+    [ ! -e "$CHECKPOINT_FILE" ]
+}
+
+@test "context-monitor: a named main agent still receives notices without an agent ID" {
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl" | jq '.agent_type="sample"')"
+    [ "$status" -eq 0 ]
+    [[ "$(model_context)" == *"Real transcript context"* ]]
+}
+
 @test "context-monitor: leading-zero absolute thresholds are decimal" {
     export INTERPULSE_COORD_CONTEXT_TOKENS=0130000
     run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"

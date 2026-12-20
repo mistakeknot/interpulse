@@ -27,7 +27,7 @@ scripts/bump-version.sh <version>   # bump, commit, push, publish
 
 **Problem:** Claude Code sessions accumulate context silently. By the time you notice degradation, you've lost important context to compaction. No early warning system.
 
-**Solution:** PostToolUse hook uses dual-threshold logic: `level = max(pressure_level, context_level)`. Pressure tracks tool call weight with time decay. Context reads Claude Code's `context_window.remaining_percentage` and normalizes for the 16.5% autocompact buffer. Either metric can trigger warnings. Debounce starts at 5 calls and doubles on persistent warnings up to 80 calls, with severity escalation bypassing debounce.
+**Solution** — PostToolUse takes the higher of the transcript pressure band and the usable context warning level. If transcript usage is unavailable, estimated tokens and weighted tool activity determine pressure. The hook normalizes Claude Code's `context_window.remaining_percentage` for the 16.5% autocompact buffer. Debounce starts at 5 calls and doubles on persistent warnings up to 80 calls, with severity escalation bypassing debounce.
 
 A third, independent signal tracks REAL transcript context against a fixed ABSOLUTE token threshold (default 100000, the `INTERPULSE_COORD_CONTEXT_DEFAULT` constant in `lib/interpulse-lib.sh`), because a large window can delay percentage-based warnings. `hooks/context-monitor.sh` reports crossings of that absolute threshold (once per 25k-token band) alongside its existing heuristic bands. A Stop hook, `hooks/coordinator-handoff.sh`, uses the same absolute threshold and the same measurement function to decide whether to advise a T3 thread or BB worker, or block a BB coordinator.
 
@@ -76,17 +76,17 @@ Level = max(pressure_level, context_level) — either metric can trigger warning
 | Idle decay | -0.5 per 10 minutes |
 | Token estimate | cumulative tool output length / 4 |
 
-Use the latest positive transcript token count for the token bands. When unavailable, estimate tokens from cumulative tool output length divided by four. A fresh transcript measurement takes precedence after compaction.
+The latest positive transcript token count alone sets the pressure band, even after compaction. Only when the transcript provides no positive count does the monitor use the higher band from estimated tokens and the activity score.
 
 Set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to a decimal token count of at least 10,000 with up to 17 significant digits. Round each percentage up to a whole token. An unset or invalid window uses the fixed limits below.
 
-| Band | Pressure score | Window used | At 160k | Fixed fallback |
+| Band | Fallback score | Window used | At 160k | Fixed fallback |
 |------|----------------|-------------|---------|----------------|
 | Yellow | > 60 | ≥ 60% | 96k | > 150k |
 | Orange | > 90 | ≥ 75% | 120k | > 180k |
 | Red | > 120 | ≥ 88% | 140.8k | > 200k |
 
-The highest matching band wins across score, token count and usable context remaining. The session stays green when none applies.
+Usable context remaining can independently raise the warning level. The session stays green when neither signal reaches yellow.
 
 ### Context Thresholds (ground truth)
 
@@ -105,12 +105,15 @@ Reads `context_window.remaining_percentage` from PostToolUse stdin JSON and norm
 - Severity escalation (e.g., yellow→orange, orange→red) bypasses debounce and fires immediately
 - Debounce state stored at `/tmp/interpulse-debounce-${SESSION_ID}.json`
 
+Both hooks ignore payloads with a nonempty `agent_id` so subagents cannot consume a parent session's warnings or handoff notices. A named main agent can have `agent_type` alone.
+
+PostToolUse sends model-visible guidance through `hookSpecificOutput.additionalContext`. Stop displays `systemMessage` advisories to the operator. When `T3CODE_THREAD_ID` is set, it takes precedence over `BB_THREAD_ID`. T3 gets checkpoint and optional rotation advice without a BB lookup or block.
+
 ### Absolute Real-Context Threshold (independent of the two signals above)
 
 `hooks/context-monitor.sh` (PostToolUse) and `hooks/coordinator-handoff.sh` (Stop) both measure the REAL transcript context via `lib/interpulse-lib.sh`'s `_ip_transcript_tokens` — the last main-chain assistant record's `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` — and compare it against a fixed **absolute** token count (`INTERPULSE_COORD_CONTEXT_TOKENS`, default 100000 from `INTERPULSE_COORD_CONTEXT_DEFAULT` in `lib/interpulse-lib.sh`), never a percentage of the window. This is deliberate: on a 1M-token model, 150k real tokens is only ~15% used and never trips the percentage-based bands above.
 
-PostToolUse sends model-visible guidance through `hookSpecificOutput.additionalContext`. Stop displays `systemMessage` advisories to the operator. When `T3CODE_THREAD_ID` is set, it takes precedence over `BB_THREAD_ID`. T3 gets checkpoint and optional rotation advice without a BB lookup or block. The monitor reports the absolute threshold once per 25k-token band even when pressure is green.
-
+- `context-monitor.sh` reports a crossing once per 25k-token band as `additionalContext`, independent of (and in addition to) its heuristic pressure/context-window level — it can fire while the heuristic level is still green.
 - `coordinator-handoff.sh` (Stop) makes this a `{"decision":"block", ...}` for a bb **coordinator** thread (marked via `bb handoff coordinator status --self --json`, or has non-archived children), and an advisory `systemMessage` for a **worker** thread. Blocking re-fires once per 25k-token band past the threshold (counted from zero, so 100k, 125k, 150k, …), not on every Stop. A coordinator with rotation enabled at any rotate-at of at least 2x its seed is trusted whatever the value (even above the threshold) and stays silent until context is 25k past it; a rotate-at below 2x the seed, or rotation disabled or missing, is still advised.
 - A coordinator's directive is only ever `bb handoff coordinator enable --self --rotate-at N`, with N = max(threshold, 2x the marking's `seedTokens`): bb declines to rotate below 2x the seed ("threshold-below-seed") and otherwise rotates on idle. The hook never advises `--replace` or a model, and stays silent on the vizier thread (title starts "Masaq' | vizier"). A coordinator already enabled at a valid N is silent for the first 25k-token band, then gets a non-blocking note.
 - State (the per-session band file) is written only after a full determination completes for that Stop — never before or during a bb lookup that outcome depends on — so a transient bb failure never freezes a band as "checked" for the rest of its 25k tokens. See the header comment in `hooks/coordinator-handoff.sh` for the full rationale.

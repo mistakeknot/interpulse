@@ -4,17 +4,19 @@
 # remaining_percentage (when available from Claude Code).
 #
 # Dual-threshold: level = max(pressure_level, context_level)
-#   Pressure thresholds (transcript tokens or estimate, highest band wins):
-#     Yellow : pressure > 60,  tokens >= 60% of compact window (legacy > 150k)
-#     Orange : pressure > 90,  tokens >= 75% of compact window (legacy > 180k)
-#     Red    : pressure > 120, tokens >= 88% of compact window (legacy > 200k)
+#   Pressure thresholds use measured transcript tokens when available.
+#   Otherwise use the higher band from estimated tokens and activity score.
+#     Yellow : tokens >= 60% of compact window (legacy > 150k), fallback score > 60
+#     Orange : tokens >= 75% of compact window (legacy > 180k), fallback score > 90
+#     Red    : tokens >= 88% of compact window (legacy > 200k), fallback score > 120
 #   Context thresholds (ground truth, normalized for 16.5% autocompact buffer):
 #     Green  : usable >= 35%
 #     Yellow : usable < 35%
 #     Orange : usable < 20%
 #     Red    : usable < 10%
 #
-# Debounce: 5 tool calls between warnings. Severity escalation bypasses debounce.
+# Repeated warnings start 5 calls apart and back off to 80 by doubling the gap.
+# Escalation fires immediately. Absolute notices fire once per 25k-token band.
 #
 # ABSOLUTE real-context tracking (added alongside the two heuristic signals
 # above, neither of which it replaces): both percentage-based thresholds
@@ -41,6 +43,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "$SCRIPT_DIR/lib/interpulse-lib.sh"
 
 INPUT=$(cat)
+# Subagents share the parent's session and transcript. Named main agents
+# can also have agent_type, but only subagents have a nonempty agent_id.
+jq -e '(.agent_id // "") != ""' <<<"$INPUT" >/dev/null 2>&1 && exit 0
 SID=$(_ip_session_id "$INPUT")
 [[ -z "$SID" ]] && exit 0
 
@@ -168,17 +173,25 @@ if [[ "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" =~ ^0*([1-9][0-9]{4,16})$ ]]; then
   RED_AT=$(( (WINDOW * 88 + 99) / 100 ))
 fi
 
-# Tool output accumulates across compactions. Prefer the latest measured context.
+# Both tool output and activity can stay high across compactions.
 BAND_TOKENS=$EST_TOKENS
 (( REAL_TOKENS > 0 )) && BAND_TOKENS=$REAL_TOKENS
 
 PRESSURE_LEVEL=""
-if (( BAND_TOKENS >= RED_AT )) || awk "BEGIN{exit($PRESSURE > 120 ? 0 : 1)}" 2>/dev/null; then
+if (( BAND_TOKENS >= RED_AT )); then
   PRESSURE_LEVEL="red"
-elif (( BAND_TOKENS >= ORANGE_AT )) || awk "BEGIN{exit($PRESSURE > 90 ? 0 : 1)}" 2>/dev/null; then
+elif (( BAND_TOKENS >= ORANGE_AT )); then
   PRESSURE_LEVEL="orange"
-elif (( BAND_TOKENS >= YELLOW_AT )) || awk "BEGIN{exit($PRESSURE > 60 ? 0 : 1)}" 2>/dev/null; then
+elif (( BAND_TOKENS >= YELLOW_AT )); then
   PRESSURE_LEVEL="yellow"
+fi
+if (( REAL_TOKENS == 0 )); then
+  SCORE_LEVEL=$(awk -v score="$PRESSURE" 'BEGIN {
+    if (score > 120) print "red"
+    else if (score > 90) print "orange"
+    else if (score > 60) print "yellow"
+  }')
+  PRESSURE_LEVEL=$(_ip_max_level "$PRESSURE_LEVEL" "$SCORE_LEVEL")
 fi
 
 # Determine context-window threshold level (ground truth when available)

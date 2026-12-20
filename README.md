@@ -54,17 +54,17 @@ Warnings appear automatically as hooks fire — no manual checking needed for th
 | Idle decay | -0.5 per 10 minutes |
 | Token estimate | Cumulative tool output length / 4 |
 
-Use the latest positive transcript token count for the token bands. When unavailable, estimate tokens from cumulative tool output length divided by four. A fresh transcript measurement takes precedence after compaction.
+The latest positive transcript token count alone sets the pressure band, even after compaction. Only when the transcript provides no positive count does the monitor use the higher band from estimated tokens and the activity score.
 
 Set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to a decimal token count of at least 10,000 with up to 17 significant digits. Round each percentage up to a whole token. An unset or invalid window uses the fixed limits below.
 
-| Band | Pressure score | Window used | At 160k | Fixed fallback |
+| Band | Fallback score | Window used | At 160k | Fixed fallback |
 |------|----------------|-------------|---------|----------------|
 | Yellow | > 60 | ≥ 60% | 96k | > 150k |
 | Orange | > 90 | ≥ 75% | 120k | > 180k |
 | Red | > 120 | ≥ 88% | 140.8k | > 200k |
 
-The highest matching band wins across score, token count and usable context remaining. The session stays green when none applies.
+Usable context remaining can independently raise the warning level. The session stays green when neither signal reaches yellow.
 
 ## Architecture
 
