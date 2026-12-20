@@ -166,6 +166,17 @@ _ip_transcript_tokens() {
   printf '%s %s\n' "$tokens" "$model"
 }
 
+# Reject oversized values before arithmetic and treat leading zeros as decimal.
+_ip_coord_threshold() {
+  local value="${INTERPULSE_COORD_CONTEXT_TOKENS:-$INTERPULSE_COORD_CONTEXT_DEFAULT}"
+  [[ "$value" =~ ^[0-9]{1,18}$ ]] || return 1
+  printf '%d\n' "$((10#$value))"
+}
+
+# T3 may inherit a BB thread ID. Keep the nudge advisory on both hook paths.
+# shellcheck disable=SC2034 # Read by both hooks after sourcing this library.
+INTERPULSE_T3_GUIDANCE='Save a deterministic checkpoint. At a clean stopping point, defer to the coordinating thread or, if authorized, rotate with t3_thread_send(threadId="<current thread ID>", message="Resume from <checkpoint path>", mode="queue", freshContext=true).'
+
 # Default absolute real-context threshold, in tokens, for the coordinator
 # handoff Stop hook and context-monitor.sh's absolute report. Both read it from
 # here, so this is the one place to tune it; INTERPULSE_COORD_CONTEXT_TOKENS

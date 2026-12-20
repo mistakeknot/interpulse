@@ -27,12 +27,12 @@ scripts/bump-version.sh <version>   # bump, commit, push, publish
 
 **Problem:** Claude Code sessions accumulate context silently. By the time you notice degradation, you've lost important context to compaction. No early warning system.
 
-**Solution:** PostToolUse hook uses dual-threshold logic: `level = max(pressure_level, context_level)`. Pressure tracks tool call weight with time decay. Context reads Claude Code's `context_window.remaining_percentage` and normalizes for the 16.5% autocompact buffer. Either metric can trigger warnings. Debounces at 5 calls between warnings, with severity escalation bypassing debounce.
+**Solution** — PostToolUse takes the higher of the transcript pressure band and the usable context warning level. If transcript usage is unavailable, estimated tokens and weighted tool activity determine pressure. The hook normalizes Claude Code's `context_window.remaining_percentage` for the 16.5% autocompact buffer. Debounce starts at 5 calls and doubles on persistent warnings up to 80 calls, with severity escalation bypassing debounce.
 
-A third, independent signal tracks REAL transcript context against a fixed ABSOLUTE token threshold (default 100000, the `INTERPULSE_COORD_CONTEXT_DEFAULT` constant in `lib/interpulse-lib.sh`), because the two signals above scale with the model's context window and fire far too late on 1M-context models. `hooks/context-monitor.sh` reports crossings of that absolute threshold (once per 25k-token band) alongside its existing heuristic bands. A Stop hook, `hooks/coordinator-handoff.sh`, uses the same absolute threshold and the same measurement function to decide whether a bb coordinator/worker thread needs a handoff nudge — blocking for coordinators, advisory for workers.
+A third, independent signal tracks REAL transcript context against a fixed ABSOLUTE token threshold (default 100000, the `INTERPULSE_COORD_CONTEXT_DEFAULT` constant in `lib/interpulse-lib.sh`), because a large window can delay percentage-based warnings. `hooks/context-monitor.sh` reports crossings of that absolute threshold (once per 25k-token band) alongside its existing heuristic bands. A Stop hook, `hooks/coordinator-handoff.sh`, uses the same absolute threshold and the same measurement function to decide whether to advise a T3 thread or BB worker, or block a BB coordinator.
 
 **Plugin Type:** Claude Code skill + hook plugin
-**Current Version:** 0.1.2
+**Current Version:** 0.1.15
 
 ## Architecture
 
@@ -41,11 +41,11 @@ interpulse/
 ├── .claude-plugin/
 │   └── plugin.json               # 1 skill
 ├── skills/
-│   └── status/SKILL.md           # Pressure dashboard
+│   └── pressure/SKILL.md         # Pressure dashboard
 ├── hooks/
 │   ├── hooks.json                # PostToolUse + Stop registration
 │   ├── context-monitor.sh        # Pressure tracker with warn/checkpoint logic + absolute real-context reporting
-│   └── coordinator-handoff.sh    # Stop hook: bb coordinator/worker handoff nudge at an absolute token threshold
+│   └── coordinator-handoff.sh    # Stop hook: T3 and BB handoff guidance at an absolute token threshold
 ├── lib/
 │   └── interpulse-lib.sh         # Shared state management + transcript token measurement
 ├── scripts/
@@ -67,7 +67,7 @@ interpulse/
 
 Level = max(pressure_level, context_level) — either metric can trigger warnings.
 
-### Pressure Thresholds (heuristic)
+### Pressure and token thresholds
 
 | Parameter | Value |
 |-----------|-------|
@@ -76,12 +76,17 @@ Level = max(pressure_level, context_level) — either metric can trigger warning
 | Idle decay | -0.5 per 10 minutes |
 | Token estimate | cumulative tool output length / 4 |
 
-| Zone | Pressure | Est. Tokens | Action |
-|------|----------|-------------|--------|
-| Green | < 60 | < 150k | Normal |
-| Yellow | 60+ | ~150k | Warning |
-| Orange | 90+ | ~180k | Strong warning |
-| Red | 120+ | ~200k | Auto-checkpoint |
+The latest positive transcript token count alone sets the pressure band, even after compaction. Only when the transcript provides no positive count does the monitor use the higher band from estimated tokens and the activity score.
+
+Set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to a decimal token count of at least 10,000 with up to 17 significant digits. Round each percentage up to a whole token. An unset or invalid window uses the fixed limits below.
+
+| Band | Fallback score | Window used | At 160k | Fixed fallback |
+|------|----------------|-------------|---------|----------------|
+| Yellow | > 60 | ≥ 60% | 96k | > 150k |
+| Orange | > 90 | ≥ 75% | 120k | > 180k |
+| Red | > 120 | ≥ 88% | 140.8k | > 200k |
+
+Usable context remaining can independently raise the warning level. The session stays green when neither signal reaches yellow.
 
 ### Context Thresholds (ground truth)
 
@@ -89,16 +94,20 @@ Reads `context_window.remaining_percentage` from PostToolUse stdin JSON and norm
 
 | Zone | Usable Remaining | Example Raw % | Action |
 |------|-----------------|---------------|--------|
-| Green | > 35% | > 46% | Normal |
-| Yellow | <= 35% | <= 46% | Warning |
-| Orange | <= 20% | <= 33% | Strong warning |
-| Red | <= 10% | <= 25% | Auto-checkpoint |
+| Green | ≥ 35% | > 46% | Normal |
+| Yellow | < 35% | <= 46% | Warning |
+| Orange | < 20% | <= 33% | Strong warning |
+| Red | < 10% | <= 25% | Auto-checkpoint |
 
 ### Debounce
 
-- 5 tool calls minimum between repeated warnings at the same level
+- Initially 5 tool calls minimum between repeated warnings at the same level
 - Severity escalation (e.g., yellow→orange, orange→red) bypasses debounce and fires immediately
 - Debounce state stored at `/tmp/interpulse-debounce-${SESSION_ID}.json`
+
+Both hooks ignore payloads with a nonempty `agent_id` so subagents cannot consume a parent session's warnings or handoff notices. A named main agent can have `agent_type` alone.
+
+PostToolUse sends model-visible guidance through `hookSpecificOutput.additionalContext`. Stop displays `systemMessage` advisories to the operator. When `T3CODE_THREAD_ID` is set, it takes precedence over `BB_THREAD_ID`. T3 gets checkpoint and optional rotation advice without a BB lookup or block.
 
 ### Absolute Real-Context Threshold (independent of the two signals above)
 
@@ -144,7 +153,7 @@ Guards against double-loading. Sourced by both hooks and skill scripts.
 
 ### Hooks
 - `hooks/context-monitor.sh` — PostToolUse hook, fires on `Edit|Write|Bash|Task|NotebookEdit|MultiEdit`. Timeout: 5s.
-- `hooks/coordinator-handoff.sh` — Stop hook. Timeout: 5s.
+- `hooks/coordinator-handoff.sh` — Stop hook. Timeout: 10s.
 
 Both registered in `hooks/hooks.json` (separate from plugin.json).
 
@@ -164,7 +173,7 @@ bats tests/shell/*.bats          # hook behavior tests (coordinator-handoff, con
 
 ## Known Constraints
 
-- Pressure thresholds are heuristic — actual compaction depends on message structure, not just token count
+- Pressure thresholds are heuristic. Actual compaction also depends on message structure.
 - Context thresholds use ground truth when available, but `context_window.remaining_percentage` may be absent in subagents or older Claude Code versions
 - Session state is ephemeral (`/tmp/`) — no cross-session pressure history
 - Extracted from intercheck; context monitoring is orthogonal to code quality

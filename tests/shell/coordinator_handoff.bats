@@ -27,6 +27,7 @@ setup() {
     export PATH="$STUB_DIR:$PATH"
     export INTERPULSE_COORD_STATE_DIR="$STATE_DIR"
     export BB_THREAD_ID="thr_test0001"
+    unset T3CODE_THREAD_ID CLAUDE_CODE_AUTO_COMPACT_WINDOW
     unset INTERPULSE_COORD_HOOK
     unset INTERPULSE_COORD_CONTEXT_TOKENS
     unset INTERPULSE_COORD_TIME_BUDGET_S
@@ -82,7 +83,116 @@ hook_input() {  # $1 = transcript path, $2 = stop_hook_active (true/false), $3 =
     [ ! -e "$STATE_DIR/bb-calls" ]   # bb consulted only above the threshold
 }
 
-@test "coordinator-handoff: silent with no BB_THREAD_ID" {
+@test "coordinator-handoff: subagent payloads cannot consume or clear parent handoff bands" {
+    export T3CODE_THREAD_ID=t3-test
+    parent="$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    run bash "$HOOK" <<< "$(jq '.agent_id="child"' <<< "$parent")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ ! -e "$STATE_DIR/sess-1.t3.band" ]
+
+    run bash "$HOOK" <<< "$parent"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"freshContext=true"* ]]
+    echo 4 > "$STATE_DIR/sess-1.band"
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/60k.jsonl" | jq '.agent_id="child"')"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ "$(cat "$STATE_DIR/sess-1.t3.band")" = 5 ]
+    [ "$(cat "$STATE_DIR/sess-1.band")" = 4 ]
+}
+
+@test "coordinator-handoff: T3 advises once per band without blocking or calling bb" {
+    unset BB_THREAD_ID
+    export T3CODE_THREAD_ID=t3-test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    make_bb_stub
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/95k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    for fixture in 105k-sonnet 130k-opus; do
+        run bash "$HOOK" <<< "$(hook_input "$FIXTURES/$fixture.jsonl")"
+        [ "$status" -eq 0 ]
+        msg="$(jq -er 'select(has("decision") | not) | .systemMessage' <<<"$output")"
+        [[ "$msg" == *checkpoint*"the coordinating thread"*'t3_thread_send(threadId='*'message='*'mode="queue", freshContext=true)'* ]]
+        [[ "$msg" != *"bb handoff"* ]]
+        run bash "$HOOK" <<< "$(hook_input "$FIXTURES/$fixture.jsonl")"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    done
+    [ ! -e "$STATE_DIR/bb-calls" ]
+}
+
+@test "coordinator-handoff: T3 respects override and active Stop with inherited BB ID" {
+    export T3CODE_THREAD_ID=t3-test INTERPULSE_COORD_CONTEXT_TOKENS=125000
+    make_bb_stub '{"marking":{},"rotationEnabled":false}'
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl" true)"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *125000*freshContext=true* ]]
+    [ ! -e "$STATE_DIR/bb-calls" ]
+
+    # A T3 advisory cannot stand in for a subsequent BB determination.
+    unset T3CODE_THREAD_ID
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.decision' <<<"$output")" = block ]
+    [[ "$output" == *"bb handoff coordinator enable --self --rotate-at 125000"* ]]
+}
+
+@test "coordinator-handoff: leading-zero thresholds use decimal tokens" {
+    make_bb_stub '{"marking":{},"rotationEnabled":false}'
+    export INTERPULSE_COORD_CONTEXT_TOKENS=0130000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    export INTERPULSE_COORD_CONTEXT_TOKENS=080000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/95k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$(jq -er .reason <<<"$output")" == *"--rotate-at 80000."* ]]
+}
+
+@test "coordinator-handoff: T3 compaction resets both clients' bands before BB re-entry" {
+    make_bb_stub '{"marking":{},"rotationEnabled":false}'
+    echo 5 > "$STATE_DIR/sess-1.band"
+    echo 5 > "$STATE_DIR/sess-1.t3.band"
+    export T3CODE_THREAD_ID=t3-test
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/60k.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ ! -e "$STATE_DIR/sess-1.t3.band" ]
+    [ ! -e "$STATE_DIR/sess-1.band" ]
+    unset T3CODE_THREAD_ID
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    [ "$(jq -er .decision <<<"$output")" = block ]
+}
+
+@test "coordinator-handoff: ps rejecting -q falls back to -p and detects headless Claude" {
+    cat > "$STUB_DIR/ps" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$INTERPULSE_COORD_STATE_DIR/ps-calls"
+case " $* " in
+    *" -q "*) exit 1 ;;
+    *" ppid= -p "*) echo 42 ;;
+    *" args= -p "*) echo "claude --print" ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$STUB_DIR/ps"
+    make_bb_stub
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    grep -q -- '-q ' "$STATE_DIR/ps-calls"
+    grep -q -- 'args= -p 42' "$STATE_DIR/ps-calls"
+    [ ! -e "$STATE_DIR/bb-calls" ]
+}
+
+@test "coordinator-handoff: silent with neither thread ID" {
     unset BB_THREAD_ID
     make_bb_stub
     run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"

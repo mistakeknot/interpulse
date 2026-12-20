@@ -4,18 +4,19 @@
 # remaining_percentage (when available from Claude Code).
 #
 # Dual-threshold: level = max(pressure_level, context_level)
-#   Pressure thresholds (heuristic):
-#     Green  : pressure < 60,  tokens < 150k  — no output
-#     Yellow : pressure >= 60, tokens >= 150k  — moderate warning
-#     Orange : pressure >= 90, tokens >= 180k  — wrap up warning
-#     Red    : pressure >= 120, tokens >= 200k — auto-checkpoint + urgent warning
+#   Pressure thresholds use measured transcript tokens when available.
+#   Otherwise use the higher band from estimated tokens and activity score.
+#     Yellow : tokens >= 60% of compact window (legacy > 150k), fallback score > 60
+#     Orange : tokens >= 75% of compact window (legacy > 180k), fallback score > 90
+#     Red    : tokens >= 88% of compact window (legacy > 200k), fallback score > 120
 #   Context thresholds (ground truth, normalized for 16.5% autocompact buffer):
-#     Green  : usable > 35%
-#     Yellow : usable <= 35%
-#     Orange : usable <= 20%
-#     Red    : usable <= 10%
+#     Green  : usable >= 35%
+#     Yellow : usable < 35%
+#     Orange : usable < 20%
+#     Red    : usable < 10%
 #
-# Debounce: 5 tool calls between warnings. Severity escalation bypasses debounce.
+# Repeated warnings start 5 calls apart and back off to 80 by doubling the gap.
+# Escalation fires immediately. Absolute notices fire once per 25k-token band.
 #
 # ABSOLUTE real-context tracking (added alongside the two heuristic signals
 # above, neither of which it replaces): both percentage-based thresholds
@@ -42,11 +43,16 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 source "$SCRIPT_DIR/lib/interpulse-lib.sh"
 
 INPUT=$(cat)
+# Subagents share the parent's session and transcript. Named main agents
+# can also have agent_type, but only subagents have a nonempty agent_id.
+jq -e '(.agent_id // "") != ""' <<<"$INPUT" >/dev/null 2>&1 && exit 0
 SID=$(_ip_session_id "$INPUT")
 [[ -z "$SID" ]] && exit 0
 
 TOOL=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null)
-OUTPUT_LEN=$(echo "$INPUT" | jq -r '.tool_output // "" | length' 2>/dev/null || echo 0)
+OUTPUT_LEN=$(echo "$INPUT" | jq -r '
+  .tool_response // .tool_output // ""
+  | if type == "string" then length else (tojson | length) end' 2>/dev/null || echo 0)
 
 # --- Absolute real-context measure (same function, same threshold, as the
 #     Stop hook) ---
@@ -54,8 +60,7 @@ TRANSCRIPT_PATH=$(_ip_transcript_path "$INPUT")
 REAL_RESULT="$(_ip_transcript_tokens "$TRANSCRIPT_PATH")"
 REAL_TOKENS="${REAL_RESULT%% *}"
 [[ "$REAL_TOKENS" =~ ^[0-9]+$ ]] || REAL_TOKENS=0
-ABS_THRESHOLD="${INTERPULSE_COORD_CONTEXT_TOKENS:-$INTERPULSE_COORD_CONTEXT_DEFAULT}"
-[[ "$ABS_THRESHOLD" =~ ^[0-9]+$ ]] || ABS_THRESHOLD="$INTERPULSE_COORD_CONTEXT_DEFAULT"
+ABS_THRESHOLD="$(_ip_coord_threshold)" || ABS_THRESHOLD="$INTERPULSE_COORD_CONTEXT_DEFAULT"
 ABS_BAND="$(_ip_absolute_band "$REAL_TOKENS" "$ABS_THRESHOLD")"
 ABS_CROSSED=false
 [[ -n "$ABS_BAND" ]] && ABS_CROSSED=true
@@ -83,15 +88,15 @@ fi
 # call once past the threshold.
 ABS_NOTE=""
 if [[ "$ABS_CROSSED" == true ]]; then
-  if [[ -n "$ABS_BAND_FILE" ]]; then
-    PREV_ABS_BAND=""
-    if [[ -f "$ABS_BAND_FILE" ]]; then
-      # P2-3: never let a failing `cat` (unreadable file) reach the
-      # script-wide ERR trap as the tail of an `&&` list -- that would
-      # silence this note permanently instead of just once.
-      PREV_ABS_BAND="$(cat "$ABS_BAND_FILE" 2>/dev/null)" || PREV_ABS_BAND=""
-    fi
-    if [[ "$PREV_ABS_BAND" != "$ABS_BAND" ]]; then
+  PREV_ABS_BAND=""
+  if [[ -f "$ABS_BAND_FILE" ]]; then
+    # P2-3: never let a failing `cat` (unreadable file) reach the
+    # script-wide ERR trap as the tail of an `&&` list -- that would
+    # silence this note permanently instead of just once.
+    PREV_ABS_BAND="$(cat "$ABS_BAND_FILE" 2>/dev/null)" || PREV_ABS_BAND=""
+  fi
+  if [[ "$PREV_ABS_BAND" != "$ABS_BAND" ]]; then
+    if [[ -n "$ABS_BAND_FILE" ]]; then
       # Grouped so 2>/dev/null actually covers a failure to OPEN
       # "$ABS_BAND_FILE" for writing (e.g. a foreign-owned/unreadable band
       # file left over from a prior run): `cmd > "$f" 2>/dev/null` alone
@@ -99,10 +104,13 @@ if [[ "$ABS_CROSSED" == true ]]; then
       # its "Permission denied" straight to the real stderr before
       # `2>/dev/null` ever takes effect.
       { printf '%s' "$ABS_BAND" > "$ABS_BAND_FILE"; } 2>/dev/null || true
-      ABS_NOTE="Real transcript context is ~${REAL_TOKENS} tokens, past the absolute handoff threshold of ${ABS_THRESHOLD} (independent of context-window percentage). Coordinator threads: run bb handoff coordinator enable --self --rotate-at N, with N at least ${ABS_THRESHOLD} and at least 2x the seedTokens shown by bb handoff coordinator status --self --json (bb declines a lower value); bb then rotates the thread on idle."
     fi
-  else
-    ABS_NOTE="Real transcript context is ~${REAL_TOKENS} tokens, past the absolute handoff threshold of ${ABS_THRESHOLD} (independent of context-window percentage). Coordinator threads: run bb handoff coordinator enable --self --rotate-at N, with N at least ${ABS_THRESHOLD} and at least 2x the seedTokens shown by bb handoff coordinator status --self --json (bb declines a lower value); bb then rotates the thread on idle."
+    ABS_NOTE="Real transcript context is ~${REAL_TOKENS} tokens, past the absolute handoff threshold of ${ABS_THRESHOLD} (independent of context-window percentage)."
+    if [[ -n "${T3CODE_THREAD_ID:-}" ]]; then
+      ABS_NOTE+=" $INTERPULSE_T3_GUIDANCE"
+    else
+      ABS_NOTE+=" Coordinator threads: run bb handoff coordinator enable --self --rotate-at N, with N at least ${ABS_THRESHOLD} and at least 2x the seedTokens shown by bb handoff coordinator status --self --json (bb declines a lower value); bb then rotates the thread on idle."
+    fi
   fi
 elif [[ -n "$ABS_BAND_FILE" ]]; then
   # P2-2: below threshold -- clear any stale band marker so climbing back
@@ -152,14 +160,38 @@ NEW_STATE=$(jq -n \
   '{calls:$calls, last_call_ts:$ts, pressure:$pressure, heavy_calls:$heavy, est_tokens:$tokens}')
 _ip_write_state "$SF" "$NEW_STATE"
 
-# Determine pressure-based threshold level
+# First token in each band. Preserve strict > comparisons on legacy limits.
+# Require at least 10,000 tokens. Limit to 17 significant decimal digits so
+# multiplying by 88 fits signed 64-bit arithmetic. Round fractional tokens up.
+YELLOW_AT=150001
+ORANGE_AT=180001
+RED_AT=200001
+if [[ "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" =~ ^0*([1-9][0-9]{4,16})$ ]]; then
+  WINDOW=$((10#${BASH_REMATCH[1]}))
+  YELLOW_AT=$(( (WINDOW * 60 + 99) / 100 ))
+  ORANGE_AT=$(( (WINDOW * 75 + 99) / 100 ))
+  RED_AT=$(( (WINDOW * 88 + 99) / 100 ))
+fi
+
+# Both tool output and activity can stay high across compactions.
+BAND_TOKENS=$EST_TOKENS
+(( REAL_TOKENS > 0 )) && BAND_TOKENS=$REAL_TOKENS
+
 PRESSURE_LEVEL=""
-if (( EST_TOKENS > 200000 )) || awk "BEGIN{exit($PRESSURE > 120 ? 0 : 1)}" 2>/dev/null; then
+if (( BAND_TOKENS >= RED_AT )); then
   PRESSURE_LEVEL="red"
-elif (( EST_TOKENS > 180000 )) || awk "BEGIN{exit($PRESSURE > 90 ? 0 : 1)}" 2>/dev/null; then
+elif (( BAND_TOKENS >= ORANGE_AT )); then
   PRESSURE_LEVEL="orange"
-elif (( EST_TOKENS > 150000 )) || awk "BEGIN{exit($PRESSURE > 60 ? 0 : 1)}" 2>/dev/null; then
+elif (( BAND_TOKENS >= YELLOW_AT )); then
   PRESSURE_LEVEL="yellow"
+fi
+if (( REAL_TOKENS == 0 )); then
+  SCORE_LEVEL=$(awk -v score="$PRESSURE" 'BEGIN {
+    if (score > 120) print "red"
+    else if (score > 90) print "orange"
+    else if (score > 60) print "yellow"
+  }')
+  PRESSURE_LEVEL=$(_ip_max_level "$PRESSURE_LEVEL" "$SCORE_LEVEL")
 fi
 
 # Determine context-window threshold level (ground truth when available)
@@ -297,6 +329,11 @@ if [[ -n "$_ipm_ib_lib" ]]; then
   fi
 fi
 
+# Claude Code delivers PostToolUse guidance to the model in hookSpecificOutput.
+emit_context() {
+  jq -n --arg msg "$1" '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:$msg}}'
+}
+
 # Only emit output when a threshold is crossed
 case "$LEVEL" in
   red)
@@ -304,7 +341,7 @@ case "$LEVEL" in
     {
       echo "# Session Checkpoint (auto-generated)"
       echo "Session: $SID"
-      echo "Pressure: $PRESSURE | Est. tokens: ~${EST_TOKENS}"
+      echo "Pressure: $PRESSURE | Context tokens: ~${BAND_TOKENS}"
       [[ -n "${CONTEXT_USABLE:-}" ]] && echo "Context window: ${CONTEXT_USABLE}% usable remaining (raw: ${CONTEXT_REMAINING}%)"
       echo "Tool calls: $CALLS ($HEAVY heavy)"
       echo "Time: $(date -Iseconds)"
@@ -313,8 +350,7 @@ case "$LEVEL" in
     [[ -n "${CONTEXT_USABLE:-}" ]] && _ipm_ctx_detail=", context: ${CONTEXT_USABLE}% usable remaining"
     _ipm_abs_suffix=""
     [[ -n "$ABS_NOTE" ]] && _ipm_abs_suffix=" ${ABS_NOTE}"
-    jq -n --arg msg "Context is near exhaustion (pressure: $PRESSURE, ~${EST_TOKENS} tokens${_ipm_ctx_detail}). Checkpoint written to $CHECKPOINT. Commit your work and wrap up NOW.${_ipm_abs_suffix}" \
-      '{"additionalContext": $msg}'
+    emit_context "Context is near exhaustion (pressure: $PRESSURE, ~${BAND_TOKENS} tokens${_ipm_ctx_detail}). Checkpoint written to $CHECKPOINT. Commit your work and wrap up NOW.${_ipm_abs_suffix}"
     ;;
   orange)
     # Smart checkpoint: signal intermem via interband at orange pressure
@@ -340,16 +376,14 @@ case "$LEVEL" in
     [[ -n "${CONTEXT_USABLE:-}" ]] && _ipm_ctx_detail=", context: ${CONTEXT_USABLE}% usable remaining"
     _ipm_abs_suffix=""
     [[ -n "$ABS_NOTE" ]] && _ipm_abs_suffix=" ${ABS_NOTE}"
-    jq -n --arg msg "Context pressure is high (pressure: $PRESSURE, ~${EST_TOKENS} tokens${_ipm_ctx_detail}). Finish current work and commit. Avoid launching new subagents.${_ipm_checkpoint_msg}${_ipm_abs_suffix}" \
-      '{"additionalContext": $msg}'
+    emit_context "Context pressure is high (pressure: $PRESSURE, ~${BAND_TOKENS} tokens${_ipm_ctx_detail}). Finish current work and commit. Avoid launching new subagents.${_ipm_checkpoint_msg}${_ipm_abs_suffix}"
     ;;
   yellow)
     _ipm_ctx_detail=""
     [[ -n "${CONTEXT_USABLE:-}" ]] && _ipm_ctx_detail=", context: ${CONTEXT_USABLE}% usable remaining"
     _ipm_abs_suffix=""
     [[ -n "$ABS_NOTE" ]] && _ipm_abs_suffix=" ${ABS_NOTE}"
-    jq -n --arg msg "Context pressure is moderate (pressure: $PRESSURE, ~${EST_TOKENS} tokens${_ipm_ctx_detail}). Consider wrapping up current task before starting new ones.${_ipm_abs_suffix}" \
-      '{"additionalContext": $msg}'
+    emit_context "Context pressure is moderate (pressure: $PRESSURE, ~${BAND_TOKENS} tokens${_ipm_ctx_detail}). Consider wrapping up current task before starting new ones.${_ipm_abs_suffix}"
     ;;
 esac
 
@@ -360,5 +394,5 @@ esac
 # of tracking this separately: it fires on a 1M-context session where the
 # percentage signal may never fire at all).
 if [[ -z "$LEVEL" && -n "$ABS_NOTE" ]]; then
-  jq -n --arg msg "$ABS_NOTE" '{"additionalContext": $msg}'
+  emit_context "$ABS_NOTE"
 fi
