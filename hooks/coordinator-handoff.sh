@@ -105,19 +105,19 @@
 # about 6s, falling back to the documented safe default ("window unknown").
 # hooks.json's Stop entry timeout is 10s, giving headroom above the worst case.
 #
-# Coordinator: blocking `{"decision":"block","reason":...}`.
-# Worker: advisory `{"systemMessage":...}`, never a block.
+# BB coordinator: blocking `{"decision":"block","reason":...}`.
+# BB worker or T3 thread: operator-visible advisory `{"systemMessage":...}`, never a block.
 # Silent (exit 0, no output) on: jq missing, a headless/`claude -p` session
 # or a dispatched child that inherited a coordinator's BB_THREAD_ID (see
 # _ip_is_headless below), INTERPULSE_COORD_HOOK=off,
-# no BB_THREAD_ID, stop_hook_active, below threshold, a same-band repeat
+# neither thread ID, stop_hook_active, below threshold, a same-band repeat
 # that already reached a determined outcome, or any bb lookup
 # failure/timeout (which never persists band state -- see above).
 #
 # Known limits: requires bash >= 4.4 (`${x,,}`) and coreutils `timeout`
 # (stock macOS bash/coreutils are not supported -- the hook exits 1 there
-# and never enforces); PostToolUse's `additionalContext` output shape in
-# hooks/context-monitor.sh is unchanged by this hardening pass.
+# and never enforces). PostToolUse delivers model-visible guidance through
+# hookSpecificOutput.additionalContext in hooks/context-monitor.sh.
 set -uo pipefail
 trap 'exit 0' ERR
 
@@ -142,6 +142,7 @@ source "$SCRIPT_DIR/../lib/interpulse-lib.sh"
 command -v jq >/dev/null 2>&1 || exit 0
 
 [[ "${INTERPULSE_COORD_HOOK:-}" == "off" ]] && exit 0
+[[ -n "${T3CODE_THREAD_ID:-}" || -n "${BB_THREAD_ID:-}" ]] || exit 0
 
 # --- Headless / dispatched-child guard (P1-1) ---------------
 # A Stop hook's decision:"block" is injected as a NEW PROMPT TURN. In a
@@ -175,12 +176,14 @@ command -v jq >/dev/null 2>&1 || exit 0
 # a documented session-id field on an already-budgeted bb call, this stays
 # a ps-only check.
 _ip_is_headless() {
-    local pid=$$ args exe
+    local pid=$$ args exe selector=-q
+    # Quick PID selection avoids scanning the process table at every step.
+    ps -q "$pid" -o ppid= >/dev/null 2>&1 || selector=-p
     local _i
     for _i in 1 2 3 4 5 6 7 8; do
-        pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" || return 1
+        pid="$(ps -o ppid= "$selector" "$pid" 2>/dev/null | tr -d ' ')" || return 1
         [[ -z "$pid" || "$pid" == "0" || "$pid" == "1" ]] && return 1
-        args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
+        args="$(ps -o args= "$selector" "$pid" 2>/dev/null)" || return 1
         # Match the executable's basename only, so a wrapper shell whose
         # command line merely mentions "claude" (a plugin path) is skipped
         # and the walk continues to the real claude ancestor.
@@ -196,9 +199,6 @@ _ip_is_headless() {
     return 1
 }
 _ip_is_headless && exit 0
-
-# Not a bb session: nothing to hand off.
-[[ -n "${BB_THREAD_ID:-}" ]] || exit 0
 
 INPUT="$(cat)"
 
@@ -217,14 +217,17 @@ if [[ -z "$SESSION_ID" ]]; then
     [[ -n "$SESSION_ID" && "$SESSION_ID" != "unknown-" ]] || SESSION_ID="unknown"
 fi
 
-THRESHOLD="${INTERPULSE_COORD_CONTEXT_TOKENS:-$INTERPULSE_COORD_CONTEXT_DEFAULT}"
-[[ "$THRESHOLD" =~ ^[0-9]+$ ]] || exit 0
+THRESHOLD="$(_ip_coord_threshold)" || exit 0
 
 STATE_DIR="${INTERPULSE_COORD_STATE_DIR:-$HOME/.interpulse/coordinator-handoff}"
 STATE_WRITABLE=true
 mkdir -p "$STATE_DIR" 2>/dev/null || STATE_WRITABLE=false
 SAFE_SID="$(printf '%s' "$SESSION_ID" | tr '/:' '__')"
-BAND_FILE="$STATE_DIR/${SAFE_SID}.band"
+BB_BAND_FILE="$STATE_DIR/${SAFE_SID}.band"
+T3_BAND_FILE="$STATE_DIR/${SAFE_SID}.t3.band"
+BAND_FILE="$BB_BAND_FILE"
+# An advisory must never consume the BB coordinator's blocking check.
+[[ -n "${T3CODE_THREAD_ID:-}" ]] && BAND_FILE="$T3_BAND_FILE"
 
 # --- Context measure (shared with context-monitor.sh's absolute tracking) ---
 RESULT="$(_ip_transcript_tokens "$TRANSCRIPT")"
@@ -235,7 +238,7 @@ if (( CONTEXT_TOKENS < THRESHOLD )); then
     # P2-2: clear any stale band marker so re-entering a later band (e.g.
     # after a /compact drop and climbing back up) isn't suppressed by a
     # band number that was already "handled" before the drop.
-    [[ "$STATE_WRITABLE" == true ]] && rm -f "$BAND_FILE" 2>/dev/null
+    [[ "$STATE_WRITABLE" == true ]] && rm -f "$BB_BAND_FILE" "$T3_BAND_FILE" 2>/dev/null
     exit 0
 fi
 
@@ -263,6 +266,12 @@ _persist_band() {
     { printf '%s' "$band" > "$BAND_FILE"; } 2>/dev/null || true
 }
 
+
+if [[ -n "${T3CODE_THREAD_ID:-}" ]]; then
+    jq -n --arg msg "Context handoff (advisory): ~${CONTEXT_TOKENS} tokens (threshold ${THRESHOLD}). $INTERPULSE_T3_GUIDANCE" '{"systemMessage":$msg}'
+    _persist_band
+    exit 0
+fi
 
 # --- Who counts as a coordinator (bb consulted fresh, once per band) ---
 # Every bb-lookup failure below exits WITHOUT calling _persist_band, so the

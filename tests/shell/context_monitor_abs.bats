@@ -1,23 +1,14 @@
 #!/usr/bin/env bats
 bats_require_minimum_version 1.5.0
-# Tests for hooks/context-monitor.sh's absolute real-context extension.
-#
-# This does NOT touch the existing heuristic pressure/context-window
-# percentage behavior (covered implicitly here by asserting it still fires
-# unchanged); it adds a second, independent absolute-token signal that:
-#   - measures the same real transcript tokens the Stop hook
-#     (hooks/coordinator-handoff.sh) uses, via the same lib function;
-#   - reports once per 25k-token band past INTERPULSE_COORD_CONTEXT_TOKENS
-#     (default 100000), as an additionalContext note;
-#   - fires even when the heuristic level is green (the whole point: a 1M
-#     window session can have a huge absolute token count while still
-#     "green" on the percentage-based signal).
+# PostToolUse pressure bands and independent absolute handoff guidance.
 
 setup() {
     HOOK="$BATS_TEST_DIRNAME/../../hooks/context-monitor.sh"
     FIXTURES="$BATS_TEST_DIRNAME/../fixtures/coordinator-handoff"
     SID="cm-abs-$$-$RANDOM"
+    unset CLAUDE_CODE_AUTO_COMPACT_WINDOW T3CODE_THREAD_ID BB_THREAD_ID
     unset INTERPULSE_COORD_CONTEXT_TOKENS
+    export HOME="$BATS_TEST_TMPDIR"
 
     # Band-throttle state now lives under INTERPULSE_COORD_STATE_DIR (P2-3
     # hardening: a predictable /tmp path is symlink-attackable on a shared
@@ -40,18 +31,159 @@ teardown() {
     rm -rf "$STATE_DIR"
 }
 
-hook_input() {  # $1 = transcript path (or empty), $2 = tool_output length filler
+hook_input() {  # $1 = transcript path (or empty), $2 = tool_response length filler
     local transcript_arg=()
     [[ -n "${1:-}" ]] && transcript_arg=(--arg t "$1")
     jq -n "${transcript_arg[@]}" --arg sid "$SID" --arg out "${2:-x}" \
-        '{session_id: $sid, tool_name: "Read", tool_output: $out} + (if $ARGS.named | has("t") then {transcript_path: $ARGS.named.t} else {} end)'
+        '{session_id: $sid, tool_name: "Bash", hook_event_name: "PostToolUse", tool_response: $out} + (if $ARGS.named | has("t") then {transcript_path: $ARGS.named.t} else {} end)'
 }
 
-# Same as hook_input but reads a large tool_output from a file (--rawfile),
+# Same as hook_input but reads a large tool_response from a file (--rawfile),
 # avoiding an ARG_MAX failure from a very long --arg value.
-hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
+hook_input_big_output() {  # $1 = transcript path, $2 = tool_response file
     jq -n --arg t "$1" --arg sid "$SID" --rawfile out "$2" \
-        '{session_id: $sid, tool_name: "Read", tool_output: $out, transcript_path: $t}'
+        '{session_id: $sid, tool_name: "Bash", hook_event_name: "PostToolUse", tool_response: $out, transcript_path: $t}'
+}
+
+model_context() {
+    jq -er 'select(has("additionalContext") | not)
+        | .hookSpecificOutput
+        | select(.hookEventName == "PostToolUse")
+        | .additionalContext | strings' <<<"$output"
+}
+
+@test "context-monitor: object and array tool_response use serialized length before legacy tool_output" {
+    for response in '{"stdout":"abcdefgh"}' '["abcdefgh",123]'; do
+        input="$(hook_input | jq --argjson r "$response" '.tool_response=$r | .tool_output="xxxx"')"
+        rm -f "$STATE_FILE"
+        run bash "$HOOK" <<< "$input"
+        [ "$status" -eq 0 ]
+        [ "$(jq -r .est_tokens "$STATE_FILE")" -eq "$(( ${#response} / 4 ))" ]
+    done
+}
+
+@test "context-monitor: legacy tool_output is used when tool_response is absent" {
+    run bash "$HOOK" <<< "$(hook_input | jq 'del(.tool_response) | .tool_output="abcdefgh"')"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r .est_tokens "$STATE_FILE")" -eq 2 ]
+}
+
+@test "context-monitor: real tokens select and label all three 160k bands" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    for pair in "105k-sonnet:pressure is moderate" "130k-opus:pressure is high" "160k-sonnet:near exhaustion"; do
+        fixture="${pair%%:*}"
+        run bash "$HOOK" <<< "$(hook_input "$FIXTURES/$fixture.jsonl" "abcd")"
+        [ "$status" -eq 0 ]
+        msg="$(model_context)"
+        [[ "$msg" == *"${pair#*:}"*"~${fixture%%k*}000 tokens)"*"Real transcript context"* ]]
+    done
+    [ -f "$CHECKPOINT_FILE" ]
+}
+
+@test "context-monitor: post-compaction 20k measurement overrides a stale 150k estimate" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    echo '{"est_tokens":150000}' > "$STATE_FILE"
+    echo '{"type":"assistant","message":{"usage":{"input_tokens":20000}}}' > "$STATE_DIR/compact.jsonl"
+    run bash "$HOOK" <<< "$(hook_input "$STATE_DIR/compact.jsonl" "abcd")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    [ ! -e "$CHECKPOINT_FILE" ]
+}
+
+@test "context-monitor: leading-zero absolute thresholds are decimal" {
+    export INTERPULSE_COORD_CONTEXT_TOKENS=0130000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    export INTERPULSE_COORD_CONTEXT_TOKENS=080000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/95k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$(model_context)" == *"threshold of 80000 "* ]]
+}
+
+# Seed cumulative estimates so a small tool call can exercise exact boundaries.
+check_estimate() {
+    printf '{"est_tokens":%d}\n' "$(($1 - 1))" > "$STATE_FILE"
+    rm -f "$DEBOUNCE_FILE"
+    run bash "$HOOK" <<< "$(hook_input "" "abcd")"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.est_tokens' "$STATE_FILE")" = "$1" ]
+    if [[ "$2" == green ]]; then
+        [ -z "$output" ]
+    else
+        [[ "$(model_context)" == *"$2"* ]]
+    fi
+}
+
+@test "context-monitor: 160k window warns at 60%, 75% and 88%" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    check_estimate 95999 green
+    check_estimate 96000 "pressure is moderate"
+    check_estimate 119999 "pressure is moderate"
+    check_estimate 120000 "pressure is high"
+    check_estimate 140799 "pressure is high"
+    [ ! -e "$CHECKPOINT_FILE" ]
+    check_estimate 140800 "near exhaustion"
+    [ -f "$CHECKPOINT_FILE" ]
+}
+
+@test "context-monitor: bands scale with other decimal windows and round up" {
+    export CLAUDE_CODE_AUTO_COMPACT_WINDOW=080001
+    check_estimate 48000 green
+    check_estimate 48001 "pressure is moderate"
+    check_estimate 60001 "pressure is high"
+    check_estimate 70401 "near exhaustion"
+}
+
+@test "context-monitor: unset window keeps strict legacy boundaries" {
+    check_estimate 150000 green
+    check_estimate 150001 "pressure is moderate"
+    check_estimate 180000 "pressure is moderate"
+    check_estimate 180001 "pressure is high"
+    check_estimate 200000 "pressure is high"
+    check_estimate 200001 "near exhaustion"
+}
+
+@test "context-monitor: empty, invalid, tiny and oversized windows use legacy bands" {
+    for window in '' 0 9999 -1 160k 160000.0 100000000000000000 99999999999999999999999; do
+        export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$window"
+        check_estimate 140800 green
+        check_estimate 180001 "pressure is high"
+        check_estimate 200001 "near exhaustion"
+    done
+}
+
+@test "context-monitor: T3 guidance respects the independent real-token override" {
+    export T3CODE_THREAD_ID=t3-test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    export INTERPULSE_COORD_CONTEXT_TOKENS=125000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    msg="$(model_context)"
+    [[ "$msg" == *"pressure is moderate"* ]]
+    [[ "$msg" != *"t3_thread_send"* ]]
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl")"
+    [ "$status" -eq 0 ]
+    msg="$(model_context)"
+    [[ "$msg" == *125000*checkpoint*"the coordinating thread"*'t3_thread_send(threadId='*'message='*'mode="queue", freshContext=true)'* ]]
+    [[ "$msg" != *"bb handoff"* ]]
+}
+
+@test "context-monitor: T3 wins over an inherited BB ID even without band storage" {
+    export T3CODE_THREAD_ID=t3-test BB_THREAD_ID=thr_test
+    export INTERPULSE_COORD_STATE_DIR="$STATE_DIR/file"
+    touch "$INTERPULSE_COORD_STATE_DIR"
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"freshContext=true"* ]]
+    [[ "$output" != *"bb handoff"* ]]
+}
+
+@test "context-monitor: BB guidance keeps the seed floor and idle rotation" {
+    export BB_THREAD_ID=thr_test CLAUDE_CODE_AUTO_COMPACT_WINDOW=160000
+    run bash "$HOOK" <<< "$(hook_input "$FIXTURES/105k-sonnet.jsonl")"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"bb handoff coordinator enable --self --rotate-at N, with N at least 100000 and at least 2x the seedTokens"* ]]
+    [[ "$output" == *"bb then rotates the thread on idle."* ]]
 }
 
 @test "context-monitor abs: no transcript_path leaves existing green behavior untouched" {
@@ -70,7 +202,7 @@ hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
     run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl" "small")"
     [ "$status" -eq 0 ]
     [ -n "$output" ]
-    msg="$(jq -r '.additionalContext' <<<"$output")"
+    msg="$(model_context)"
     [[ "$msg" == *"130000"* ]]
     [[ "$msg" == *"100000"* ]]
 }
@@ -93,7 +225,7 @@ hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
     run bash "$HOOK" <<< "$(hook_input "$FIXTURES/160k-sonnet.jsonl" "small")"
     [ "$status" -eq 0 ]
     [ -n "$output" ]
-    msg="$(jq -r '.additionalContext' <<<"$output")"
+    msg="$(model_context)"
     [[ "$msg" == *"160000"* ]]
 }
 
@@ -105,20 +237,17 @@ hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
     [ -n "$output" ]
 }
 
-@test "context-monitor abs: existing heuristic RED behavior is preserved and gets the abs note appended" {
-    # A single huge tool_output (chars/4 estimate) pushes est_tokens over
-    # 200000 in one call, triggering the pre-existing RED heuristic path
-    # (checkpoint file + additionalContext), independent of any transcript.
+@test "context-monitor: large string tool_response triggers estimated red without a transcript" {
     big_output_file="$(mktemp)"
     head -c 900000 /dev/zero | tr '\0' 'a' > "$big_output_file"
-    run bash "$HOOK" <<< "$(hook_input_big_output "$FIXTURES/130k-opus.jsonl" "$big_output_file")"
+    run bash "$HOOK" <<< "$(hook_input_big_output "" "$big_output_file")"
     rm -f "$big_output_file"
     [ "$status" -eq 0 ]
     [ -n "$output" ]
-    msg="$(jq -r '.additionalContext' <<<"$output")"
+    msg="$(model_context)"
     [[ "$msg" == *"near exhaustion"* ]]
     [[ "$msg" == *"Checkpoint written to"* ]]
-    [[ "$msg" == *"130000"* ]]
+    [[ "$msg" == *"~225000 tokens"* ]]
     [ -f "$CHECKPOINT_FILE" ]
 }
 
@@ -139,7 +268,7 @@ hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
     run bash "$HOOK" <<< "$(hook_input "$FIXTURES/130k-opus.jsonl" "small")"
     [ "$status" -eq 0 ]
     [ -n "$output" ]
-    msg="$(jq -r '.additionalContext' <<<"$output")"
+    msg="$(model_context)"
     [[ "$msg" == *"130000"* ]]
 }
 
@@ -156,7 +285,7 @@ hook_input_big_output() {  # $1 = transcript path, $2 = tool_output file
     run bash "$HOOK" <<< "$(hook_input "$FIXTURES/160k-sonnet.jsonl" "small")"
     [ "$status" -eq 0 ]
     [ -n "$output" ]
-    msg="$(jq -r '.additionalContext' <<<"$output")"
+    msg="$(model_context)"
     [[ "$msg" == *"160000"* ]]
 
     chmod 600 "$ABS_BAND_FILE"
